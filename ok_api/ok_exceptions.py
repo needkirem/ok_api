@@ -3,7 +3,6 @@ class OkApiException(Exception):
 
 
 class ApiError(OkApiException):
-
     def __init__(self, message, *, code=None, method=None, data=None, status_code=None):
         super().__init__(message)
         self.message = message
@@ -14,7 +13,6 @@ class ApiError(OkApiException):
 
 
 class OkUploadException(OkApiException):
-
     def __init__(self, message, *, cause=None):
         super().__init__(message)
         self.message = message

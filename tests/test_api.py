@@ -19,10 +19,16 @@ class RequestTest(HttpTestCase):
         request = self.request()
         self.assertEqual((request.method, request.url), ('POST', 'https://api.ok.ru/fb.do'))
         self.assertEqual(request.headers['Content-Type'], 'application/x-www-form-urlencoded')
-        self.assertEqual(self.form(), {
-            'method': ['friends.get'], 'application_key': ['key'], 'access_token': ['token'],
-            'sort_type': ['PRESENT'], 'sig': ['917e6e67131b6a59f124b36719574838'],
-        })
+        self.assertEqual(
+            self.form(),
+            {
+                'method': ['friends.get'],
+                'application_key': ['key'],
+                'access_token': ['token'],
+                'sort_type': ['PRESENT'],
+                'sig': ['917e6e67131b6a59f124b36719574838'],
+            },
+        )
 
     def test_photo_commit_special_characters(self):
         self.ok.photosV2.commit(photo_id='abc+/', token='a+b==')
@@ -57,7 +63,9 @@ class StrictModeTest(HttpTestCase):
                 with self.assertRaises(ApiError) as caught:
                     self.ok.friends.get()
                 error = caught.exception
-                self.assertEqual((error.code, error.status_code, error.method), (101, 200, 'friends.get'))
+                self.assertEqual(
+                    (error.code, error.status_code, error.method), (101, 200, 'friends.get')
+                )
                 if payload == body:
                     self.assertEqual(error.message, 'PARAM_API_KEY')
                     self.assertEqual(error.data, body['error_data'])
@@ -75,10 +83,13 @@ class StrictModeTest(HttpTestCase):
             self.ok.friends.get()
 
     def test_api_error_does_not_echo_credentials(self):
-        self.send.return_value = reply({
-            'error_code': 104, 'error_msg': 'PARAM_SIGNATURE : sig=private',
-            'error_data': {'access_token': 'private'},
-        })
+        self.send.return_value = reply(
+            {
+                'error_code': 104,
+                'error_msg': 'PARAM_SIGNATURE : sig=private',
+                'error_data': {'access_token': 'private'},
+            }
+        )
         with self.assertRaises(ApiError) as caught:
             self.ok.friends.get()
         self.assertEqual(caught.exception.message, 'PARAM_SIGNATURE')

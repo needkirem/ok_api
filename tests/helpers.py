@@ -19,6 +19,7 @@ def reply(body=b'', status=200, headers=None):
 class HttpTestCase(unittest.TestCase):
     def setUp(self):
         self.ok = OkApi('token', 'key', 'secret')
+        self.addCleanup(self.ok.close)
         # Inspect the final request, including requests' form and multipart encoding.
         transport = patch('requests.Session.send', return_value=reply({}))
         self.send = transport.start()
