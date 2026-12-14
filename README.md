@@ -52,3 +52,5 @@ python -m ruff check .
 python -m build
 python -m twine check --strict dist/*
 ```
+
+[Как выпустить версию через GitHub Actions](https://github.com/needkirem/ok_api/blob/master/docs/publishing.md)
