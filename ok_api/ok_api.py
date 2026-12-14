@@ -1,8 +1,10 @@
 import re
+import warnings
 from hashlib import md5
 
 import requests
 
+from ._parameters import normalize_params
 from .ok_exceptions import ApiError
 
 
@@ -25,8 +27,13 @@ def _parse_response(response, method, *, expect_json=True):
         # only the symbolic OK error name in the printable exception.
         name = re.match(r'^([A-Z][A-Z0-9_]+)(?:\s*:|$)', str(fields.get('error_msg', '')))
         message = name.group(1) if name else 'OK API error'
-        raise ApiError(message, code=code, method=method, data=fields.get('error_data'),
-                       status_code=response.status_code)
+        raise ApiError(
+            message,
+            code=code,
+            method=method,
+            data=fields.get('error_data'),
+            status_code=response.status_code,
+        )
     if not response.ok:
         raise ApiError(f'HTTP {response.status_code}', method=method, status_code=response.status_code)
     if expect_json and invalid_json:
@@ -34,59 +41,103 @@ def _parse_response(response, method, *, expect_json=True):
     return data
 
 
-class OkApi:
-    """Основной класс для работы с REST API OK"""
-
-    def __init__(self, access_token, application_key, application_secret_key, *, raise_on_api_error=False):
-        """
-        Parameters:
-            access_token (str): Токен доступа
-            application_key (str): Публичный ключ приложения
-            application_secret_key (str): Секретный ключ приложения
-            raise_on_api_error (bool): Вызывать ApiError при ошибке ОК даже при HTTP 200
-
-        """
-        self.__API_URL = 'https://api.ok.ru/fb.do'
-        self.__access_token = access_token
-        self.__application_key = application_key
-        self.__application_secret_key = application_secret_key
-        self.__raise_on_api_error = raise_on_api_error
-        self.__methods = None
-
-    @property
-    def http(self):
-        return requests.Session()
-
-    @property
-    def __get_session_secret_key(self):
-        return md5('{}{}'.format(self.__access_token,
-                                 self.__application_secret_key).encode('utf-8')).hexdigest().lower()
-
-    def __signature(self, params):
-        params = ''.join(['{}={}'.format(key, params[key]) for key in sorted(params.keys())])
-        return md5('{}{}'.format(params, self.__get_session_secret_key).encode('utf-8')).hexdigest().lower()
+class _Method:
+    def __init__(self, client, name):
+        self._client = client
+        self._name = name
 
     def __getattr__(self, item):
-        ok_api = OkApi(access_token=self.__access_token,
-                       application_key=self.__application_key,
-                       application_secret_key=self.__application_secret_key,
-                       raise_on_api_error=self.__raise_on_api_error)
-        ok_api.__methods = self.__methods + '.' + item if self.__methods else item
-        return ok_api
+        if item.startswith('_'):
+            raise AttributeError(item)
+        return _Method(self._client, f'{self._name}.{item}')
 
     def __call__(self, *args, **kwargs):
-        return self._request(self.__methods, kwargs)
+        if args:
+            warnings.warn(
+                'Positional arguments are ignored. Use keyword arguments.',
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        return self._client._request(self._name, kwargs)
+
+
+class OkApi:
+    """Клиент REST API ОК. Переданная извне сессия остаётся у вызывающего кода."""
+
+    _API_URL = 'https://api.ok.ru/fb.do'
+    _RETRYABLE_READS = {'friends.get', 'users.getInfo', 'users.getCurrentUser'}
+
+    def __init__(
+        self,
+        access_token,
+        application_key,
+        application_secret_key=None,
+        *,
+        session_secret_key=None,
+        raise_on_api_error=False,
+        session=None,
+        timeout=30,
+        upload_timeout=300,
+        retry_reads=False,
+    ):
+        if not application_key:
+            raise ValueError('application_key is required')
+        if access_token is not None and not access_token:
+            raise ValueError('Use access_token=None for a sessionless call')
+        if session_secret_key is not None:
+            if not session_secret_key or access_token is None or application_secret_key is not None:
+                raise ValueError(
+                    'session_secret_key requires access_token without application_secret_key'
+                )
+            self._signing_key = session_secret_key
+        elif not application_secret_key:
+            raise ValueError('application_secret_key is required without session_secret_key')
+        elif access_token is None:
+            self._signing_key = application_secret_key
+        else:
+            self._signing_key = md5((access_token + application_secret_key).encode()).hexdigest()
+
+        self._access_token = access_token
+        self._application_key = application_key
+        self._raise_on_api_error = raise_on_api_error
+        self._retry_reads = retry_reads
+        self.timeout = timeout
+        self.upload_timeout = upload_timeout
+        self._owns_session = session is None
+        self.http = requests.Session() if session is None else session
+
+    def close(self):
+        if self._owns_session:
+            self.http.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
+    def __getattr__(self, item):
+        if item.startswith('_'):
+            raise AttributeError(item)
+        return _Method(self, item)
+
+    def _signature(self, params):
+        values = ''.join(f'{name}={params[name]}' for name in sorted(params))
+        return md5((values + self._signing_key).encode()).hexdigest()
 
     def _request(self, method, kwargs, *, return_json=False):
-        params = {
-            'application_key': self.__application_key,
-            'method': method
-        }
-        params.update(kwargs)
-        params['sig'] = self.__signature(params)
-        params['access_token'] = self.__access_token
-        req = self.http.post(self.__API_URL, data=params, timeout=30)
-        if return_json or self.__raise_on_api_error or not req.ok:
+        params = normalize_params(method, kwargs)
+        params.update(application_key=self._application_key, method=method)
+        params['sig'] = self._signature(params)
+        if self._access_token is not None:
+            params['access_token'] = self._access_token
+        try:
+            req = self.http.post(self._API_URL, data=params, timeout=self.timeout)
+        except (requests.Timeout, requests.ConnectionError):
+            if not self._retry_reads or method not in self._RETRYABLE_READS:
+                raise
+            req = self.http.post(self._API_URL, data=params, timeout=self.timeout)
+        if return_json or self._raise_on_api_error or not req.ok:
             data = _parse_response(req, method)
             if return_json:
                 return data

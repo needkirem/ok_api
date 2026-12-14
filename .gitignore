@@ -1,2 +1,10 @@
-.idea
-venv
+.idea/
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+build/
+dist/
+*.egg-info/
+.env

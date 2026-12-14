@@ -1,0 +1,52 @@
+[build-system]
+requires = ["hatchling>=1.26,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ok_api"
+version = "1.1.0"
+description = "Python-клиент REST API Одноклассников (ok.ru)"
+readme = "README.md"
+requires-python = ">=3.8"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{name = "needkirem", email = "needkirem@gmail.com"}]
+keywords = ["api", "ok", "wrapper"]
+dependencies = ["requests>=2.31"]
+classifiers = [
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+]
+
+[project.urls]
+Homepage = "https://github.com/needkirem/ok_api"
+Documentation = "https://github.com/needkirem/ok_api/blob/master/docs/doc.md"
+Issues = "https://github.com/needkirem/ok_api/issues"
+Source = "https://github.com/needkirem/ok_api"
+
+[project.optional-dependencies]
+dev = ["build>=1.2", "ruff>=0.9", "twine>=5"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["ok_api"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/ok_api", "/tests", "/examples", "/docs/doc.md", "/docs/ok_api_doc.md", "/docs/upload_doc.md", "/CHANGELOG.md"]
+
+[tool.ruff]
+line-length = 105
+target-version = "py38"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.ruff.format]
+quote-style = "single"
