@@ -1,5 +1,26 @@
-from .ok_api import OkApi
-from .ok_exceptions import *
+from contextlib import ExitStack, contextmanager
+from mimetypes import guess_type
+from os.path import basename
+
+from requests import RequestException
+from requests.utils import super_len
+
+from .ok_api import OkApi, _parse_response
+from .ok_exceptions import ApiError, UploadPhotoError, UploadVideoError
+
+
+_UPLOAD_TIMEOUT = 300
+
+
+@contextmanager
+def _upload_errors(error_type):
+    try:
+        yield
+    except ApiError as exc:
+        raise error_type(exc.message, cause=exc) from exc
+    except RequestException as exc:
+        # A requests error may contain the entire signed upload URL.
+        raise error_type(type(exc).__name__, cause=exc) from None
 
 
 class Upload:
@@ -14,6 +35,12 @@ class Upload:
         if not isinstance(ok_api, OkApi):
             raise TypeError('The argument must be of type OkApi')
         self.__ok_api = ok_api
+
+    def _start_upload(self, method, params):
+        answer = self.__ok_api._request(method, params, return_json=True)
+        if not isinstance(answer, dict) or not answer.get('upload_url'):
+            raise ApiError('Missing upload_url', method=method)
+        return answer
 
     def photo(self, photos, album='', group_id='', **kwargs):
         """Загрузка изображений
@@ -43,16 +70,15 @@ class Upload:
         }
         params.update(kwargs)
 
-        answer = self.__ok_api.photosV2.getUploadUrl(**params).json()
-        upload_url = answer.get('upload_url', None)
-
-        if not upload_url:
-            raise UploadPhotoError(answer)
-
-        with FileOpener(photos, content_type='image') as open_photos:
-            req = self.__ok_api.http.post(upload_url, files=open_photos)
-
-        return req.json()
+        with _upload_errors(UploadPhotoError):
+            answer = self._start_upload('photosV2.getUploadUrl', params)
+            with FileOpener(photos, content_type='image') as open_photos:
+                req = self.__ok_api.http.post(answer['upload_url'], files=open_photos,
+                                              timeout=_UPLOAD_TIMEOUT)
+            result = _parse_response(req, 'photo upload')
+            if not isinstance(result, dict):
+                raise ApiError('Invalid photo upload response', method='photo upload')
+            return result
 
     def video(self, video, file_name, **kwargs):
         """Загрузка видео
@@ -73,22 +99,25 @@ class Upload:
             dict: Словарь с ключами upload_status и video_id
 
         """
-        params = {
-            'file_name': file_name,
-            'file_size': 0
-        }
-        params.update(kwargs)
+        with _upload_errors(UploadVideoError), ExitStack() as stack:
+            stream = video if hasattr(video, 'read') else stack.enter_context(open(video, 'rb'))
+            name = basename(file_name)
+            params = {'file_name': name, 'file_size': super_len(stream)}
+            params.update(kwargs)
+            answer = self._start_upload('video.getUploadUrl', params)
+            if not answer.get('video_id'):
+                raise ApiError('Missing video_id', method='video.getUploadUrl')
 
-        answer = self.__ok_api.video.getUploadUrl(**params).json()
-        upload_url = answer.get('upload_url', None)
-
-        if not upload_url:
-            raise UploadVideoError(answer)
-
-        with FileOpener(video, content_type='video') as open_video:
-            req = self.__ok_api.__http.post(upload_url, files=open_video)
-
-        return {'upload_status': req.status_code, 'video_id': answer.get('video_id', None)}
+            content_type = guess_type(name)[0] or 'application/octet-stream'
+            req = self.__ok_api.http.post(
+                answer['upload_url'], files={'data': (name, stream, content_type)},
+                timeout=_UPLOAD_TIMEOUT, allow_redirects=False,
+            )
+            _parse_response(req, 'video upload', expect_json=False)
+            # OK uses 201 for an accepted range, not a completed upload.
+            if req.status_code != 200:
+                raise ApiError('Incomplete video upload', method='video upload', status_code=req.status_code)
+            return {'upload_status': req.status_code, 'video_id': answer['video_id']}
 
 
 class FileOpener:
