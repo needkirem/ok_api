@@ -1,6 +1,8 @@
 from contextlib import ExitStack, contextmanager
-from mimetypes import guess_type
-from os.path import basename
+from mimetypes import guess_extension, guess_type
+from ntpath import basename
+from os import fsdecode
+from urllib.parse import quote
 
 from requests import RequestException
 from requests.utils import super_len
@@ -9,7 +11,56 @@ from .ok_api import OkApi, _parse_response
 from .ok_exceptions import ApiError, UploadPhotoError, UploadVideoError
 
 
-_UPLOAD_TIMEOUT = 300
+@contextmanager
+def _open_photos(photos, content_type):
+    # Register each owned file before opening the next one.
+    with ExitStack() as stack:
+        files = []
+        for index, photo in enumerate(photos, 1):
+            if hasattr(photo, 'read'):
+                stream = photo
+                name = getattr(photo, 'name', None)
+            else:
+                stream = stack.enter_context(open(photo, 'rb'))
+                name = photo
+            filename = basename(fsdecode(name)) if name and not isinstance(name, int) else ''
+            field = f'pic{index}'
+            mime = content_type or guess_type(filename)[0] or 'image/jpeg'
+            if not mime.startswith('image/') or not mime[6:] or any(ch.isspace() for ch in mime):
+                raise ValueError('Expected an image MIME type')
+            if not filename:
+                filename = field + (guess_extension(mime) or '.img')
+            files.append((field, (filename, stream, mime)))
+        yield files
+
+
+def _photo_url(answer, count, placeholders):
+    url = answer['upload_url']
+    ids = answer.get('photo_ids')
+    if ids is not None or placeholders or '${photoIds}' in url:
+        if (
+            not isinstance(ids, list)
+            or len(ids) != count
+            or not all(isinstance(item, str) and item for item in ids)
+            or len(set(ids)) != count
+        ):
+            raise UploadPhotoError('Invalid photo_ids for this batch')
+    if '${photoIds}' in url:
+        # Keep commas as separators and preserve the rest of the signed URL.
+        return url.replace('${photoIds}', ','.join(quote(item, safe='') for item in ids))
+    if placeholders:
+        raise UploadPhotoError('Missing photoIds placeholder')
+    return url
+
+
+def _check_photos(result, count, ids):
+    photos = result.get('photos') if isinstance(result, dict) else None
+    if not isinstance(photos, dict) or len(photos) != count or (ids and set(photos) != set(ids)):
+        raise UploadPhotoError('Incomplete photo upload')
+    for photo in photos.values():
+        token = photo.get('token') if isinstance(photo, dict) else None
+        if not isinstance(token, str) or not token:
+            raise UploadPhotoError('Missing photo token')
 
 
 @contextmanager
@@ -42,42 +93,26 @@ class Upload:
             raise ApiError('Missing upload_url', method=method)
         return answer
 
-    def photo(self, photos, album='', group_id='', **kwargs):
-        """Загрузка изображений
+    def photo(self, photos, album='', group_id='', *, content_type=None, **kwargs):
+        """Загрузить один снимок или список путей и бинарных потоков.
 
-        Notes:
-            - Данный метод может загружать множество изображений за раз
-
-            - Возможно потребуется дополнительно вызвать метод photosV2.commit
-            (https://apiok.ru/dev/methods/rest/photosV2/photosV2.commit)
-
-        Parameters:
-            photos (str, file-object or list): Путь к изображениям или file-like объекты
-            album (str, optional): Id альбома, в который добавляется фото
-            group_id (str, optional): Id группы, в которую добавляется фото
-            **kwargs: Дополнительные именованые аргументы (https://apiok.ru/dev/methods/rest/photosV2/photosV2.getUploadUrl)
-
-        Returns:
-            JSON: Ответ сервера в виде JSON объекта
-
+        Для безымянного потока по умолчанию используется image/jpeg.
+        Переданные пользователем потоки остаются открытыми.
         """
-        amount_photos = len(photos) if isinstance(photos, list) else 1
-
-        params = {
-            'count': amount_photos,
-            'aid': album,
-            'gid': group_id
-        }
+        photos = photos if isinstance(photos, list) else [photos]
+        count = len(photos)
+        if not count or str(kwargs.pop('count', count)) != str(count):
+            raise ValueError('count must match a non-empty list of photos')
+        params = {'count': count, 'aid': album or None, 'gid': group_id or None}
         params.update(kwargs)
+        placeholders = str(params.get('placeholders', False)).lower() == 'true'
 
-        with _upload_errors(UploadPhotoError):
+        with _upload_errors(UploadPhotoError), _open_photos(photos, content_type) as files:
             answer = self._start_upload('photosV2.getUploadUrl', params)
-            with FileOpener(photos, content_type='image') as open_photos:
-                req = self.__ok_api.http.post(answer['upload_url'], files=open_photos,
-                                              timeout=_UPLOAD_TIMEOUT)
+            url = _photo_url(answer, count, placeholders)
+            req = self.__ok_api.http.post(url, files=files, timeout=self.__ok_api.upload_timeout)
             result = _parse_response(req, 'photo upload')
-            if not isinstance(result, dict):
-                raise ApiError('Invalid photo upload response', method='photo upload')
+            _check_photos(result, count, answer.get('photo_ids'))
             return result
 
     def video(self, video, file_name, **kwargs):
@@ -110,43 +145,15 @@ class Upload:
 
             content_type = guess_type(name)[0] or 'application/octet-stream'
             req = self.__ok_api.http.post(
-                answer['upload_url'], files={'data': (name, stream, content_type)},
-                timeout=_UPLOAD_TIMEOUT, allow_redirects=False,
+                answer['upload_url'],
+                files={'data': (name, stream, content_type)},
+                timeout=self.__ok_api.upload_timeout,
+                allow_redirects=False,
             )
             _parse_response(req, 'video upload', expect_json=False)
             # OK uses 201 for an accepted range, not a completed upload.
             if req.status_code != 200:
-                raise ApiError('Incomplete video upload', method='video upload', status_code=req.status_code)
+                raise ApiError(
+                    'Incomplete video upload', method='video upload', status_code=req.status_code
+                )
             return {'upload_status': req.status_code, 'video_id': answer['video_id']}
-
-
-class FileOpener:
-
-    def __init__(self, files_, content_type):
-        if not isinstance(files_, list):
-            files_ = [files_]
-        self.files = files_
-        self.content_type = content_type
-        self.opened_files = list()
-
-    def __enter__(self):
-        return self.open_files()
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        self.close_files()
-
-    def open_files(self):
-        files = list()
-        for i, file in enumerate(self.files):
-            if hasattr(file, 'read'):
-                temp_file = file
-            else:
-                temp_file = open(file, 'rb')
-                self.opened_files.append(temp_file)
-            files.append((f'{i}_{temp_file.name}', (temp_file.name, temp_file, self.content_type)))
-        return files
-
-    def close_files(self):
-        for file in self.opened_files:
-            file.close()
-        self.opened_files.clear()
