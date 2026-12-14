@@ -4,6 +4,7 @@ on:
   push:
     branches: [master]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -27,20 +28,61 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a release commit from master
+        if: github.ref_type == 'tag'
+        run: |
+          git merge-base --is-ancestor HEAD refs/remotes/origin/master || {
+            echo "::error::Release tags must point to a commit on master"
+            exit 1
+          }
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
+      - name: Read the package version and check the release tag
+        id: project
+        shell: python
+        run: |
+          import os
+          import tomllib
+
+          with open('pyproject.toml', 'rb') as config:
+              version = tomllib.load(config)['project']['version']
+          if os.environ['GITHUB_REF_TYPE'] == 'tag' and os.environ['GITHUB_REF_NAME'] != f'v{version}':
+              raise SystemExit(f'Expected tag v{version} for this version of ok_api')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print(f'version={version}', file=output)
       - run: python -m pip install '.[dev]'
       - run: python -m ruff check .
       - run: python -m ruff format --check .
       - run: python -m build
       - run: python -m twine check --strict dist/*
       - name: Test installed packages and examples outside the checkout
+        env:
+          EXPECTED_VERSION: ${{ steps.project.outputs.version }}
         run: |
           for artifact in dist/*.whl dist/*.tar.gz; do
             work=$(mktemp -d)
             python -m venv "$work/venv"
             "$work/venv/bin/python" -m pip install "$artifact"
             cp -R tests examples "$work/"
-            (cd "$work" && venv/bin/python -W error -m unittest discover -v)
+            (
+              cd "$work"
+              installed=$(venv/bin/python -c 'from importlib.metadata import version; print(version("ok_api"))')
+              if [[ "$installed" != "$EXPECTED_VERSION" ]]; then
+                echo "::error::$artifact has version $installed, expected $EXPECTED_VERSION"
+                exit 1
+              fi
+              venv/bin/python -W error -m unittest discover -v
+            )
           done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: distributions
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
